@@ -1,6 +1,9 @@
 """Executa a coleta, confere se o resultado faz sentido e só então grava o CSV.
 
 Uso: python -m scraper [--saida dados/imoveis.csv] [--falhas falhas]
+
+Código de saída: 0 = tudo certo; 3 = CSV gravado, mas alguma imobiliária não pôde ser coletada
+e ficou com os imóveis da última coleta dela; 1 = CSV não gravado.
 """
 import argparse
 import csv
@@ -9,26 +12,32 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from scraper import cardinali, roca
-from scraper.download import NOVAS_TENTATIVAS, PaginaIndisponivel, baixar, criar_cliente
+from scraper.download import NOVAS_TENTATIVAS, PaginaIndisponivel, Ritmo, baixar, criar_cliente
 from scraper.modelo import COLUNAS, Imovel
 
 log = logging.getLogger("scraper")
 
 SAIDA_PADRAO = Path(__file__).resolve().parent.parent / "dados" / "imoveis.csv"
 PASTA_FALHAS_PADRAO = Path("falhas")
-FONTES = (cardinali, roca)  # cada imobiliária é um módulo em scraper/ com FONTE e o jeito de coletar
-DOWNLOADS_SIMULTANEOS = 4
+# Cada imobiliária é um módulo em scraper/ com FONTE, listar_urls(cliente) e extrair_imovel(html, url)
+FONTES = (cardinali, roca)
+DOWNLOADS_SIMULTANEOS = 4      # padrão; uma imobiliária pode pedir menos (e um intervalo) no módulo dela
 MAX_TAXA_FALHAS = 0.10          # mais de 10% dos anúncios com erro: o site provavelmente mudou
 MIN_PROPORCAO_ANTERIOR = 0.70   # queda de mais de 30% em relação à última coleta gravada
 FUSO_BRASILIA = timezone(timedelta(hours=-3))  # sem horário de verão desde 2019
+# Quando uma imobiliária não pode ser coletada, os imóveis dela ficam com a última coleta que deu
+# certo, mas só por este tanto de dias: depois disso, um anúncio antigo engana mais do que ajuda
+MAX_DIAS_DADOS_ANTIGOS = 30
+SAIDA_PARCIAL = 3
 
 
 @dataclass
@@ -53,6 +62,14 @@ class Comparacao:
     novos: int = 0
     sairam: int = 0
     mudaram_de_preco: int = 0
+
+
+class ColetaInterrompida(Exception):
+    """Falhas demais no meio da coleta (site fora do ar ou bloqueando): não adianta continuar."""
+
+
+class _Cancelado(Exception):
+    """Download que nem começou porque a coleta foi interrompida."""
 
 
 class ErroComPagina(Exception):
@@ -84,25 +101,39 @@ def coletar(fonte, cliente, hoje: str | None = None, pasta_falhas: Path | None =
     """Baixa e lê todos os imóveis de uma fonte. Um anúncio com erro não derruba os outros."""
     hoje = hoje or datetime.now(FUSO_BRASILIA).date().isoformat()
     tentativas_antes = NOVAS_TENTATIVAS.total
-    if hasattr(fonte, "baixar_imoveis"):
-        # Fontes com uma busca em JSON (como a Roca) trazem tudo em poucos pedidos, sem uma página por imóvel
-        lote = fonte.baixar_imoveis(cliente, hoje)
-        resultado = ResultadoColeta(imoveis=lote.imoveis, falhas=[Falha(url, motivo) for url, motivo in lote.falhas],
-                                    indisponiveis=lote.indisponiveis, anunciados=lote.anunciados)
-        return _finalizar(resultado, tentativas_antes)
 
     urls, anunciados = fonte.listar_urls(cliente)
     log.info("%d links de imóveis encontrados (%d anunciados no site)", len(urls), anunciados)
     resultado = ResultadoColeta(anunciados=anunciados)
+    # Passou disso, a validação recusaria o resultado de qualquer jeito: melhor parar logo do que
+    # continuar pedindo páginas a um site que está fora do ar ou bloqueando
+    max_falhas = max(20, int(MAX_TAXA_FALHAS * len(urls)))
+    ritmo = Ritmo(getattr(fonte, "INTERVALO_S", 0))
+
+    parar = threading.Event()
+    trava = threading.Lock()
+    erros = [0]
 
     def processar(url: str) -> Imovel:
-        html = baixar(cliente, url)
+        if parar.is_set():
+            raise _Cancelado(url)
         try:
-            return fonte.extrair_imovel(html, url, coletado_em=hoje)
-        except Exception as erro:
-            raise ErroComPagina(erro, html) from erro
+            html = baixar(cliente, url, ritmo)
+            try:
+                return fonte.extrair_imovel(html, url, coletado_em=hoje)
+            except Exception as erro:
+                raise ErroComPagina(erro, html) from erro
+        except PaginaIndisponivel:
+            raise
+        except Exception:
+            # Contado aqui, e não no laço lá embaixo, para parar antes do próximo pedido
+            with trava:
+                erros[0] += 1
+                if erros[0] > max_falhas:
+                    parar.set()
+            raise
 
-    with ThreadPoolExecutor(max_workers=DOWNLOADS_SIMULTANEOS) as executor:
+    with ThreadPoolExecutor(max_workers=getattr(fonte, "DOWNLOADS_SIMULTANEOS", DOWNLOADS_SIMULTANEOS)) as executor:
         futuros = {executor.submit(processar, url): url for url in urls}
         for processados, futuro in enumerate(as_completed(futuros), start=1):
             url = futuros[futuro]
@@ -110,6 +141,8 @@ def coletar(fonte, cliente, hoje: str | None = None, pasta_falhas: Path | None =
                 resultado.imoveis.append(futuro.result())
             except PaginaIndisponivel:
                 resultado.indisponiveis += 1
+            except _Cancelado:
+                continue
             except Exception as erro:
                 # Diferente de um "except: pass": o erro é registrado, entra na taxa de falhas
                 # e, se a página chegou a ser baixada, o HTML fica guardado para investigar
@@ -118,6 +151,10 @@ def coletar(fonte, cliente, hoje: str | None = None, pasta_falhas: Path | None =
                 motivo = str(erro) if isinstance(erro, ErroComPagina) else f"{type(erro).__name__}: {erro}"
                 resultado.falhas.append(Falha(url, motivo, arquivo))
                 log.warning("Falha em %s: %s", url, motivo)
+                if len(resultado.falhas) > max_falhas:
+                    executor.shutdown(wait=True, cancel_futures=True)
+                    raise ColetaInterrompida(f"{len(resultado.falhas)} falhas depois de {processados} de "
+                                             f"{len(urls)} imóveis (a última: {motivo})")
             if processados % 100 == 0:
                 log.info("%d/%d imóveis processados", processados, len(urls))
 
@@ -150,19 +187,42 @@ def validar(resultado: ResultadoColeta, quantidade_anterior: int | None) -> list
     return problemas
 
 
+def ler_linhas(caminho: Path) -> dict[str, list[dict[str, str]]] | None:
+    """Fonte -> linhas do CSV gravado antes desta coleta, como estão no arquivo (None se não houver)."""
+    if not caminho.exists():
+        return None
+    linhas: dict[str, list[dict[str, str]]] = {}
+    with caminho.open(encoding="utf-8", newline="") as arquivo:
+        for linha in csv.DictReader(arquivo):
+            linhas.setdefault(linha["fonte"], []).append({coluna: linha.get(coluna) or "" for coluna in COLUNAS})
+    return linhas
+
+
 def ler_anterior(caminho: Path) -> dict[str, dict[int, float | None]] | None:
     """Fonte -> {código: total mensal} da coleta gravada antes desta (None se não houver).
 
     Separado por fonte porque o mesmo código pode existir em imobiliárias diferentes.
     """
-    if not caminho.exists():
+    linhas = ler_linhas(caminho)
+    if linhas is None:
         return None
-    anterior: dict[str, dict[int, float | None]] = {}
-    with caminho.open(encoding="utf-8", newline="") as arquivo:
-        for linha in csv.DictReader(arquivo):
-            total = float(linha["total_mensal"]) if linha["total_mensal"] else None
-            anterior.setdefault(linha["fonte"], {})[int(linha["codigo"])] = total
-    return anterior
+    return {fonte: {int(linha["codigo"]): float(linha["total_mensal"]) if linha["total_mensal"] else None
+                    for linha in linhas_da_fonte}
+            for fonte, linhas_da_fonte in linhas.items()}
+
+
+def manter_anteriores(linhas: list[dict[str, str]], hoje: date) -> tuple[list[dict[str, str]], str | None]:
+    """Os imóveis de uma imobiliária que não pôde ser coletada hoje, e a data deles.
+
+    Devolve uma lista vazia se não houver coleta anterior ou se ela for mais velha que
+    MAX_DIAS_DADOS_ANTIGOS. As linhas ficam com a data em que foram coletadas de verdade.
+    """
+    if not linhas:
+        return [], None
+    data = max(linha["coletado_em"] for linha in linhas)
+    if date.fromisoformat(data) < hoje - timedelta(days=MAX_DIAS_DADOS_ANTIGOS):
+        return [], data
+    return linhas, data
 
 
 def comparar(imoveis: list[Imovel], anterior: dict[int, float | None] | None) -> Comparacao | None:
@@ -177,19 +237,22 @@ def comparar(imoveis: list[Imovel], anterior: dict[int, float | None] | None) ->
                       mudaram_de_preco=mudaram)
 
 
-def salvar_csv(imoveis: list[Imovel], caminho: Path) -> None:
-    """Grava num arquivo temporário e troca no fim, para nunca deixar um CSV pela metade."""
+def salvar_csv(imoveis: list[Imovel | dict[str, str]], caminho: Path) -> None:
+    """Grava num arquivo temporário e troca no fim, para nunca deixar um CSV pela metade.
+
+    Aceita imóveis desta coleta (Imovel) e linhas mantidas do CSV anterior (dict).
+    """
     caminho.parent.mkdir(parents=True, exist_ok=True)
     temporario = caminho.with_suffix(".tmp")
     with temporario.open("w", encoding="utf-8", newline="") as arquivo:
         escritor = csv.DictWriter(arquivo, fieldnames=COLUNAS)
         escritor.writeheader()
-        escritor.writerows(asdict(imovel) for imovel in imoveis)
+        escritor.writerows(imovel if isinstance(imovel, dict) else asdict(imovel) for imovel in imoveis)
     os.replace(temporario, caminho)
 
 
 def escrever_resumo(resultados: dict[str, ResultadoColeta], problemas: list[str], segundos: float,
-                    comparacoes: dict[str, Comparacao | None]) -> None:
+                    comparacoes: dict[str, Comparacao | None], avisos: list[str] = ()) -> None:
     """Uma tabela com uma coluna por imobiliária, no log e na página da execução do Actions."""
     def linha(rotulo, valor):
         return rotulo, [valor(fonte, resultado) for fonte, resultado in resultados.items()]
@@ -228,6 +291,8 @@ def escrever_resumo(resultados: dict[str, ResultadoColeta], problemas: list[str]
                                  for rotulo, valores in linhas))
             for problema in problemas:
                 resumo.write(f"\n> ❌ {problema}\n")
+            for aviso in avisos:
+                resumo.write(f"\n> ⚠️ {aviso}\n")
             if falhas:
                 resumo.write("\n<details><summary>Falhas (o HTML delas está no artefato "
                              "<code>paginas-com-falha</code>)</summary>\n\n")
@@ -247,37 +312,67 @@ def main(argv: list[str] | None = None) -> int:
     shutil.rmtree(args.falhas, ignore_errors=True)  # só as falhas desta execução
 
     inicio = time.monotonic()
+    hoje = datetime.now(FUSO_BRASILIA).date()
     resultados: dict[str, ResultadoColeta] = {}
-    # Tudo ou nada: se uma imobiliária falhar, o CSV inteiro fica como estava. Gravar só as outras
-    # faria os imóveis dela "saírem" por um dia e bagunçaria o histórico de novidades
+    erros: dict[str, str] = {}   # imobiliárias que não puderam ser coletadas -> motivo
+    falhas: list[Falha] = []
     for fonte in FONTES:
         try:
             with criar_cliente() as cliente:
-                resultados[fonte.FONTE] = coletar(fonte, cliente, pasta_falhas=args.falhas)
+                resultados[fonte.FONTE] = coletar(fonte, cliente, hoje=hoje.isoformat(), pasta_falhas=args.falhas)
         except Exception as erro:
             html = getattr(erro, "html", None)  # ex.: a página de listagem mudou de formato
             if html:
                 arquivo = salvar_html_da_falha(args.falhas, f"{fonte.FONTE}_listagem", html)
-                registrar_falhas(args.falhas, [Falha(f"{fonte.FONTE}: listagem", str(erro), arquivo)])
+                falhas.append(Falha(f"{fonte.FONTE}: listagem", str(erro), arquivo))
             log.exception("A coleta da fonte %s não pôde ser concluída", fonte.FONTE)
-            return 1
+            erros[fonte.FONTE] = f"{type(erro).__name__}: {erro}"
 
-    falhas = [falha for resultado in resultados.values() for falha in resultado.falhas]
+    falhas += [falha for resultado in resultados.values() for falha in resultado.falhas]
     if falhas:
         registrar_falhas(args.falhas, falhas)
+    if not resultados:
+        log.error("Nenhuma imobiliária pôde ser coletada. O CSV NÃO foi atualizado.")
+        return 1
+
+    linhas_anteriores = ler_linhas(args.saida) or {}
     anterior = ler_anterior(args.saida) or {}
     # Cada imobiliária é comparada com ela mesma: uma queda forte numa não fica escondida pelo total
     problemas = [f"{fonte}: {problema}" for fonte, resultado in resultados.items()
                  for problema in validar(resultado, len(anterior.get(fonte, {})) or None)]
     comparacoes = {fonte: comparar(resultado.imoveis, anterior.get(fonte)) for fonte, resultado in resultados.items()}
-    escrever_resumo(resultados, problemas, time.monotonic() - inicio, comparacoes)
+
+    # Uma imobiliária que não pôde ser coletada fica com os imóveis da última coleta dela, com a data
+    # de quando foram vistos. Sem isso, os imóveis dela "sairiam" do painel e do histórico por um dia
+    # e as outras imobiliárias também ficariam paradas até ela voltar
+    mantidas: dict[str, list[dict[str, str]]] = {}
+    avisos = []
+    for fonte, motivo in erros.items():
+        mantidas[fonte], data = manter_anteriores(linhas_anteriores.get(fonte, []), hoje)
+        if mantidas[fonte]:
+            avisos.append(f"{fonte}: não pôde ser coletada ({motivo}). Continuam os "
+                          f"{len(mantidas[fonte])} imóveis da coleta de {data}.")
+        elif data:
+            avisos.append(f"{fonte}: não pôde ser coletada ({motivo}). A última coleta dela, de {data}, "
+                          f"tem mais de {MAX_DIAS_DADOS_ANTIGOS} dias: os imóveis dela saem do CSV.")
+        else:
+            avisos.append(f"{fonte}: não pôde ser coletada ({motivo}) e não há coleta anterior dela.")
+
+    escrever_resumo(resultados, problemas, time.monotonic() - inicio, comparacoes, avisos)
     if problemas:
         for problema in problemas:
             log.error(problema)
         log.error("O CSV NÃO foi atualizado, para não publicar dados quebrados.")
         return 1
 
-    imoveis = [imovel for resultado in resultados.values() for imovel in resultado.imoveis]
-    salvar_csv(imoveis, args.saida)
-    log.info("%d imóveis gravados em %s", len(imoveis), args.saida)
+    # Na ordem de FONTES, como sempre: o diff diário do CSV no git mostra só o que mudou
+    linhas = []
+    for fonte in FONTES:
+        linhas += resultados[fonte.FONTE].imoveis if fonte.FONTE in resultados else mantidas.get(fonte.FONTE, [])
+    salvar_csv(linhas, args.saida)
+    log.info("%d imóveis gravados em %s", len(linhas), args.saida)
+    if avisos:
+        for aviso in avisos:
+            log.error(aviso)
+        return SAIDA_PARCIAL
     return 0

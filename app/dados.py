@@ -41,6 +41,20 @@ def carregar_imoveis(caminho: Path = CAMINHO_CSV) -> pd.DataFrame:
     return marcar_duplicatas(adicionar_metricas(df))
 
 
+
+def imobiliarias_desatualizadas(df: pd.DataFrame) -> dict[str, object]:
+    """Nome da imobiliária -> data dos anúncios dela, para as que ficaram para trás da coleta mais recente.
+
+    Acontece quando o site de uma imobiliária não pôde ser lido: o scraper mantém os
+    imóveis da última coleta que deu certo, com a data dela.
+    """
+    if df.empty:
+        return {}
+    ultima_por_fonte = df.groupby("fonte")["coletado_em"].max()
+    atrasadas = ultima_por_fonte[ultima_por_fonte < ultima_por_fonte.max()]
+    return {IMOBILIARIAS.get(fonte, fonte): dia for fonte, dia in atrasadas.items()}
+
+
 def marcar_duplicatas(df: pd.DataFrame) -> pd.DataFrame:
     """Acrescenta `duplicata_de`: a outra imobiliária (ou outras) que parece anunciar o mesmo imóvel.
 

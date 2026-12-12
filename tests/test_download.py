@@ -5,7 +5,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 import pytest
 
-from scraper.download import NOVAS_TENTATIVAS, TENTATIVAS, FalhaDeDownload, PaginaIndisponivel, baixar, criar_cliente
+from scraper import download
+from scraper.download import (NOVAS_TENTATIVAS, TENTATIVAS, FalhaDeDownload, PaginaIndisponivel, Ritmo, baixar,
+                              criar_cliente)
 
 
 def cliente_com(responder):
@@ -46,6 +48,30 @@ def test_desiste_depois_de_todas_as_tentativas():
         baixar(cliente, "https://exemplo.com/a")
     assert len(chamadas) == TENTATIVAS
 
+
+
+def test_respeita_o_retry_after_do_site(monkeypatch):
+    esperas = []
+    monkeypatch.setattr(download.time, "sleep", esperas.append)
+    # 520 com Retry-After: a Cloudflare da Roca pedindo para ir mais devagar
+    respostas = iter([httpx.Response(520, headers={"Retry-After": "60"}),
+                      httpx.Response(429, headers={"Retry-After": "9999"}), httpx.Response(200, text="ok")])
+    with cliente_com(lambda request: next(respostas)) as cliente:
+        assert baixar(cliente, "https://exemplo.com/a") == "ok"
+    assert esperas == [60.0, download.MAX_ESPERA_PEDIDA_S]  # pedido absurdo fica no teto
+
+
+def test_ritmo_espaca_os_pedidos(monkeypatch):
+    agora, esperas = [100.0], []
+    monkeypatch.setattr(download.time, "monotonic", lambda: agora[0])
+    monkeypatch.setattr(download.time, "sleep", esperas.append)
+    ritmo = Ritmo(1.5)
+    for _ in range(3):
+        ritmo.esperar()  # o relógio parado: pedidos em sequência, sem tempo entre eles
+    assert esperas == [1.5, 3.0]
+    agora[0] += 10
+    ritmo.esperar()  # depois de um tempo parado, não espera
+    assert esperas == [1.5, 3.0]
 
 def test_imovel_retirado_redireciona_para_404():
     def responder(request):

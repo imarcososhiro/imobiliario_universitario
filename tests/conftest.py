@@ -15,6 +15,7 @@ def ler_fixture(nome: str) -> str:
 def sem_espera_entre_tentativas(monkeypatch):
     """Nos testes, as novas tentativas de download acontecem sem esperar."""
     monkeypatch.setattr("scraper.download.ESPERA_BASE_S", 0)
+    monkeypatch.setattr("scraper.roca.INTERVALO_S", 0)  # o intervalo educado entre pedidos é para o site de verdade
 
 
 @pytest.fixture(autouse=True)

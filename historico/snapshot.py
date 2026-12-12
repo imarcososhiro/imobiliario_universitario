@@ -38,17 +38,20 @@ def caminho_snapshot(pasta: Path, data) -> Path:
 
 
 def salvar_snapshot(caminho_csv: Path, pasta: Path) -> Path:
-    """Converte o CSV de uma coleta em Parquet e devolve o caminho do arquivo."""
-    con = duckdb.connect()
-    tabela = con.read_csv(str(caminho_csv), header=True, dtype=esquema()).project(", ".join(COLUNAS))
+    """Converte o CSV de uma coleta em Parquet e devolve o caminho do arquivo.
 
-    linhas, datas, imoveis, data = tabela.aggregate(
-        "count(*), count(DISTINCT coletado_em), count(DISTINCT fonte || ':' || codigo), min(coletado_em)"
-    ).fetchone()
-    if linhas == 0:
+    Só entram os imóveis vistos no dia da coleta. Quando uma imobiliária não pôde ser
+    coletada, o CSV mantém os imóveis dela com a data antiga (o dashboard ainda mostra),
+    mas o histórico não finge que eles foram vistos de novo.
+    """
+    con = duckdb.connect()
+    tudo = con.read_csv(str(caminho_csv), header=True, dtype=esquema()).project(", ".join(COLUNAS))
+    [(data,)] = tudo.aggregate("max(coletado_em)").fetchall()
+    if data is None:
         raise ValueError(f"{caminho_csv} está vazio")
-    if datas != 1:
-        raise ValueError(f"{caminho_csv} deveria ter uma única data de coleta, tem {datas}")
+    tabela = tudo.filter(f"coletado_em = DATE '{data.isoformat()}'")
+
+    linhas, imoveis = tabela.aggregate("count(*), count(DISTINCT fonte || ':' || codigo)").fetchone()
     if imoveis != linhas:
         raise ValueError(f"{caminho_csv} tem imóveis repetidos ({linhas} linhas, {imoveis} imóveis)")
 

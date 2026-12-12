@@ -1,145 +1,122 @@
-"""Testes da Roca contra um site falso que serve o sitemap e a busca salvos em tests/fixtures/roca.
+"""Testes da Roca contra um site falso que serve o sitemap e as páginas salvas em tests/fixtures/roca.
 
-As respostas da busca são reais, sem o endereço, as coordenadas e as observações dos imóveis.
+As páginas são reais (salvas em 12/12/2026 com tests/salvar_fixture.py), enxutas: sem scripts, CSS e classes.
 """
-import json
 from pathlib import Path
-from urllib.parse import unquote
 
 import httpx
 import pytest
 
 from scraper import roca
+from scraper.coleta import coletar
 from scraper.download import criar_cliente
 
 PASTA = Path(__file__).parent / "fixtures" / "roca"
 SITEMAP = (PASTA / "sitemap.xml").read_text(encoding="utf-8")
-DOCS = {doc["idtProperty"]: doc for doc in json.loads((PASTA / "busca.json").read_text(encoding="utf-8"))
-        ["response"]["docs"]}
+PAGINAS = {
+    "/imovel/locacao/apartamentos/sao-carlos/centro-edificio-studio-asia/191": "kitnet_com_desconto",
+    "/imovel/locacao/casas/sao-carlos/jardim-macarengo/10010": "casa_comercial",
+    "/imovel/locacao/casas/sao-carlos/vila-nossa-senhora-de-fatima/1274": "disponivel_em_breve",
+    "/imovel/venda-e-locacao/casas/sao-carlos/centro/7112": "venda_e_locacao",
+}
 
 
-def responder_roca(pedidos=None, sitemap=SITEMAP, busca=None):
-    """O sitemap e a busca da Roca. A busca devolve só os códigos pedidos que estão nas fixtures."""
+def pagina(nome: str) -> str:
+    return (PASTA / f"{nome}.html").read_text(encoding="utf-8")
+
+
+def ler(caminho: str):
+    return roca.extrair_imovel(pagina(PAGINAS[caminho]), roca.SITE + caminho, coletado_em="2026-12-12")
+
+
+def responder_roca(pedidos=None, sitemap=SITEMAP, **substituicoes):
+    """O sitemap e as páginas da Roca; o que não está nas fixtures responde 404 (imóvel que saiu do site)."""
+    paginas = {caminho: pagina(nome) for caminho, nome in PAGINAS.items()} | substituicoes
+
     def responder(request):
-        caminho = unquote(request.url.raw_path.decode())
+        caminho = request.url.raw_path.decode()
         if pedidos is not None:
             pedidos.append(caminho)
         if caminho == "/sitemaps/propertys.xml":
             return httpx.Response(200, text=sitemap)
-        if caminho.startswith("/api/solr/search/"):
-            if busca is not None:
-                return httpx.Response(200, text=busca)
-            consulta = json.loads(caminho.removeprefix("/api/solr/search/"))
-            docs = [DOCS[codigo] for codigo in consulta["idtsPropertys"] if codigo in DOCS]
-            return httpx.Response(200, json={"response": {"numFound": len(docs), "docs": docs}})
+        if caminho in paginas:
+            return httpx.Response(200, text=paginas[caminho])
         return httpx.Response(404)
     return responder
-
-
-def site_falso(**opcoes):
-    return httpx.MockTransport(responder_roca(**opcoes))
-
-
-def coletar(**opcoes):
-    with criar_cliente(transport=site_falso(**opcoes)) as cliente:
-        return roca.baixar_imoveis(cliente, "2026-10-16")
 
 
 def test_sitemap_so_traz_casas_e_apartamentos_para_alugar_em_sao_carlos():
     imoveis = roca.listar_imoveis(SITEMAP)
     # Ficam de fora: um apartamento em Ribeirão Preto, um só à venda e um comercial
-    assert sorted(imoveis) == sorted(DOCS)
-    assert imoveis[61376] == ("https://roca.com.br/imovel/venda-e-locacao/apartamentos/sao-carlos/"
-                              "jardim-paraiso-residencial-madre-st-bernard/61376")
+    assert sorted(imoveis) == [191, 1274, 7112, 10010, 99999]
+    assert imoveis[7112] == "https://roca.com.br/imovel/venda-e-locacao/casas/sao-carlos/centro/7112"
 
 
-def test_converte_um_apartamento():
-    imovel = roca.imovel_da_busca(DOCS[61376], "https://roca.com.br/imovel/venda-e-locacao/apartamentos/x/y/61376",
-                                  coletado_em="2026-10-16")
-    assert (imovel.fonte, imovel.codigo, imovel.tipo, imovel.subtipo) == ("roca", 61376, "Apartamento", "Padrão")
-    assert (imovel.bairro, imovel.situacao, imovel.finalidade) == ("Jardim Paraíso", "DISPONÍVEL", "Residencial")
-    assert (imovel.aluguel, imovel.condominio, imovel.iptu) == (2223.0, 220.0, 80.0)
-    assert imovel.total_mensal == 2523.0  # aluguel + condomínio + IPTU, como na Cardinali
-    assert (imovel.dormitorios, imovel.banheiros, imovel.vagas, imovel.area_util_m2) == (1, 1, 1, 40.0)
-    assert imovel.foto_url.startswith("https://") and imovel.coletado_em == "2026-10-16"
+def test_kitnet_com_desconto_de_pontualidade():
+    imovel = ler("/imovel/locacao/apartamentos/sao-carlos/centro-edificio-studio-asia/191")
+    assert (imovel.fonte, imovel.codigo, imovel.tipo, imovel.subtipo) == ("roca", 191, "Apartamento", "Kitnet")
+    assert (imovel.bairro, imovel.situacao, imovel.finalidade) == ("Centro", "DISPONÍVEL", "Residencial")  # "CENTRO"
+    assert imovel.titulo == "Kitnet para alugar no Centro, São Carlos, com 1 dormitório e garagem"
+    # Como na Cardinali: aluguel cheio, aluguel com desconto e o total com o desconto (o "Total mensal" do site)
+    assert (imovel.aluguel, imovel.aluguel_bonificado, imovel.condominio, imovel.iptu) == (1536.0, 1280.0, 229.86, 36.0)
+    assert imovel.total_mensal == 1545.86
+    assert (imovel.dormitorios, imovel.suites, imovel.banheiros, imovel.vagas) == (1, None, 1, 1)
+    assert (imovel.area_util_m2, imovel.area_construida_m2, imovel.area_total_m2) == (40.0, None, 40.0)
+    assert imovel.foto_url.startswith("https://s3.amazonaws.com/msys-imob-roca/imovel/fotos/191/")
 
 
-def test_reservado_comercial_e_bairro_em_maiusculas():
-    def converter(codigo):
-        return roca.imovel_da_busca(DOCS[codigo], roca.listar_imoveis(SITEMAP)[codigo])
-    assert converter(65346).situacao == "RESERVADO"
-    assert (converter(56678).tipo, converter(56678).finalidade) == ("Casa", "Comercial")  # casa para negócio
-    assert converter(25287).bairro == "Centro"  # o site escreve "CENTRO"
+def test_casa_comercial_fica_marcada_como_comercial():
+    imovel = ler("/imovel/locacao/casas/sao-carlos/jardim-macarengo/10010")
+    assert (imovel.tipo, imovel.subtipo, imovel.finalidade) == ("Casa", "Comercial", "Comercial")
+    assert (imovel.condominio, imovel.iptu, imovel.total_mensal) == (None, 560.0, 18560.0)
+    assert (imovel.dormitorios, imovel.suites, imovel.banheiros, imovel.vagas) == (4, 3, 5, 2)
+    assert (imovel.area_construida_m2, imovel.area_total_m2) == (360.0, 741.0)
 
 
-APARTAMENTO = DOCS[61376]  # mostra o aluguel no site
-
-
-@pytest.mark.parametrize("doc", [
-    {**APARTAMENTO, "dtaPrevisionOutput": "2026-10-29T00:00:00Z"},  # ainda alugado: "Disponível em breve"
-    {campo: valor for campo, valor in APARTAMENTO.items() if campo != "portalLocation"},  # escondido à mão
-    {**APARTAMENTO, "flgHideValLocationSite": 1},  # a marcação da página, se a busca passar a trazê-la
-], ids=["previsao_de_saida", "sem_portais", "marcacao_da_pagina"])
-def test_aluguel_sob_consulta_fica_sem_aluguel_e_sem_total(doc):
-    imovel = roca.imovel_da_busca(doc, "https://roca.com.br/imovel/locacao/apartamentos/x/y/61376")
-    # Como o "Consulte-nos" da Cardinali: sem aluguel não há total, e o dashboard deixa o imóvel de fora
+def test_valor_sob_consulta_fica_sem_total():
+    imovel = ler("/imovel/locacao/casas/sao-carlos/vila-nossa-senhora-de-fatima/1274")
     assert (imovel.aluguel, imovel.total_mensal) == (None, None)
-    assert (imovel.condominio, imovel.iptu) == (220.0, 80.0)  # esses o site continua mostrando
+    assert imovel.situacao == "DISPONÍVEL EM BREVE"  # ainda alugado, com previsão de saída do inquilino
+    assert (imovel.subtipo, imovel.bairro) == ("Padrão", "Vila Nossa Senhora de Fátima")
 
 
-def test_imovel_real_disponivel_em_breve_fica_sem_aluguel():
-    # A busca traz o aluguel (R$ 927,09), mas a página mostra "Disponível em breve" e "Valor sob consulta"
-    assert DOCS[25287]["valLocation"] == 927.09 and DOCS[25287]["dtaPrevisionOutput"]
-    assert roca.imovel_da_busca(DOCS[25287], roca.listar_imoveis(SITEMAP)[25287]).aluguel is None
+def test_imovel_a_venda_e_para_alugar_usa_o_valor_do_aluguel():
+    imovel = ler("/imovel/venda-e-locacao/casas/sao-carlos/centro/7112")
+    assert (imovel.aluguel, imovel.aluguel_bonificado, imovel.total_mensal) == (8000.4, 6667.0, 6667.0)
+    assert (imovel.subtipo, imovel.bairro) == ("Sobrado", "Centro")  # trilha /imoveis/ em vez de /alugar/
 
 
-def test_coleta_em_lotes(monkeypatch):
-    monkeypatch.setattr(roca, "POR_PEDIDO", 4)
+@pytest.mark.parametrize("titulo, subtipo", [
+    ("Kitnet para alugar no Centro", "Kitnet"),
+    ("Kitchenette mobiliada", "Kitnet"),
+    ("Kitchnet próxima à USP", "Kitnet"),
+    ("Studio mobiliado no Jardim Lutfalla", "Studio"),
+    ("Apartamento estúdio perto da UFSCar", "Studio"),
+    ("Casa Comercial para alugar", "Comercial"),
+    ("Sobrado à venda ou para alugar", "Sobrado"),
+    ("Apartamento de 2 quartos no Centro", "Padrão"),
+])
+def test_subtipo_pelo_titulo(titulo, subtipo):
+    assert roca.subtipo_do_titulo(titulo) == subtipo
+
+
+def test_pagina_em_outro_formato_e_erro_com_o_html():
+    with pytest.raises(roca.ErroDeExtracao, match="o site mudou") as erro:
+        roca.extrair_imovel("<html><h1>Manutenção</h1></html>", roca.SITE + next(iter(PAGINAS)))
+    assert erro.value.html == "<html><h1>Manutenção</h1></html>"
+
+
+def test_coleta_completa():
     pedidos = []
-    resultado = coletar(pedidos=pedidos)
-    assert pedidos[0] == "/sitemaps/propertys.xml"
-    assert len(pedidos) == 3  # o sitemap e 2 lotes (6 imóveis, 4 por pedido)
-    assert resultado.anunciados == 6
-    assert resultado.nao_alugam_para_estudantes == 1  # o site marca esse imóvel assim: fica de fora
-    assert sorted(imovel.codigo for imovel in resultado.imoveis) == sorted(set(DOCS) - {69667})
-    assert (resultado.falhas, resultado.indisponiveis) == ([], 0)
+    with criar_cliente(transport=httpx.MockTransport(responder_roca(pedidos))) as cliente:
+        resultado = coletar(roca, cliente, hoje="2026-12-12")
+    assert [imovel.codigo for imovel in resultado.imoveis] == [191, 1274, 7112, 10010]
+    assert (resultado.anunciados, resultado.indisponiveis, resultado.falhas) == (5, 1, [])  # 99999 saiu do site
+    assert pedidos[0] == "/sitemaps/propertys.xml" and len(pedidos) == 6
 
 
-def test_imovel_que_a_busca_nao_devolve_conta_como_indisponivel():
-    linha = "<url><loc>https://roca.com.br/imovel/locacao/casas/sao-carlos/centro/999999</loc></url>"
-    resultado = coletar(sitemap=SITEMAP.replace("</urlset>", linha + "</urlset>"))
-    assert (resultado.anunciados, resultado.indisponiveis) == (7, 1)
-
-
-def test_imovel_com_dado_estranho_vira_falha_sem_derrubar_os_outros(monkeypatch):
-    estranho = {**DOCS[65246], "prop_char_5": "dois"}
-    monkeypatch.setitem(DOCS, 65246, estranho)
-    resultado = coletar()
-    [(url, motivo)] = resultado.falhas
-    assert url.endswith("/65246") and motivo.startswith("ValueError")
-    assert len(resultado.imoveis) == 4
-
-
-def test_busca_fora_do_formato_interrompe_e_guarda_a_resposta():
-    with pytest.raises(roca.ErroDeExtracao) as erro:
-        coletar(busca="<html>manutenção</html>")
-    assert erro.value.html == "<html>manutenção</html>"
-
-
-def test_busca_sem_portais_em_nenhum_imovel_interrompe(monkeypatch):
-    # Se a busca deixar de trazer o campo, todos os imóveis ficariam "sob consulta" e a Roca sumiria
-    # do dashboard em silêncio: a coleta falha (e abre a issue) em vez disso
-    for codigo, doc in list(DOCS.items()):
-        monkeypatch.setitem(DOCS, codigo, {campo: valor for campo, valor in doc.items() if campo != "portalLocation"})
-    with pytest.raises(roca.ErroDeExtracao, match="portalLocation"):
-        coletar()
-
-
-def test_sitemap_sem_imoveis_interrompe():
-    with pytest.raises(roca.ErroDeExtracao, match="sitemap"):
-        coletar(sitemap='<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>')
-
-
-def test_fixtures_nao_guardam_endereco():
-    for doc in DOCS.values():
-        assert not {"fullAddress", "namStreet", "numNumber", "latitude", "longitude"} & set(doc)
+def test_sitemap_vazio_e_erro():
+    vazio = '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>'
+    with criar_cliente(transport=httpx.MockTransport(responder_roca(sitemap=vazio))) as cliente:
+        with pytest.raises(roca.ErroDeExtracao, match="sitemap da Roca"):
+            roca.listar_urls(cliente)
