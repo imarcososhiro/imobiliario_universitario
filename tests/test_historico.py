@@ -16,8 +16,8 @@ from scraper.modelo import COLUNAS, Imovel
 SITE = "https://www.cardinali.com.br"
 
 
-def imovel(codigo, total, dia, bairro="Centro", **outros):
-    return Imovel(codigo=codigo, fonte="cardinali", url=f"{SITE}/alugar/Sao-Carlos/Apartamento/Padrao/Centro/{codigo}",
+def imovel(codigo, total, dia, bairro="Centro", fonte="cardinali", **outros):
+    return Imovel(codigo=codigo, fonte=fonte, url=f"{SITE}/alugar/Sao-Carlos/Apartamento/Padrao/Centro/{codigo}",
                   tipo="Apartamento", subtipo="Padrão", bairro=bairro, total_mensal=total,
                   coletado_em=dia, **outros)
 
@@ -41,9 +41,13 @@ def test_snapshot_tem_esquema_fixo(tmp_path):
     assert (tipos["codigo"], tipos["condominio"], tipos["coletado_em"]) == ("BIGINT", "DOUBLE", "DATE")
 
 
-def test_snapshot_recusa_mais_de_uma_data(tmp_path):
-    with pytest.raises(ValueError, match="única data"):
-        salvar_dia(tmp_path, [imovel(1, 1000.0, "2026-10-14"), imovel(2, 900.0, "2026-10-15")], tmp_path)
+def test_snapshot_guarda_so_os_imoveis_vistos_no_dia(tmp_path):
+    # O imóvel 1 é de uma imobiliária que não pôde ser coletada: o CSV o mantém com a data antiga,
+    # mas o histórico do dia 15 não finge que ele foi visto de novo
+    destino = salvar_dia(tmp_path / "snapshots", [imovel(1, 1000.0, "2026-10-14"),
+                                                  imovel(2, 900.0, "2026-10-15", fonte="roca")], tmp_path)
+    assert destino.name == "2026-10-15.parquet"
+    assert duckdb.sql(f"SELECT fonte, codigo FROM '{destino}'").fetchall() == [("roca", 2)]
 
 
 def test_snapshot_recusa_imovel_repetido(tmp_path):
@@ -203,3 +207,15 @@ def test_ultima_observacao_por_semana(historico_pequeno):
         (date(2026, 1, 5), 1, 900.0), (date(2026, 1, 5), 3, 1600.0),
     ]
     assert "bairro" in semanal.columns  # traz o imóvel inteiro, não só o preço
+
+
+def test_dia_sem_uma_imobiliaria_nao_conta_como_saida(tmp_path):
+    """No dia 2 a Cardinali não pôde ser coletada (só a Roca está no snapshot)."""
+    pasta = tmp_path / "snapshots"
+    salvar_dia(pasta, [imovel(1, 1000.0, "2026-01-01"), imovel(9, 800.0, "2026-01-01", fonte="roca")], tmp_path)
+    salvar_dia(pasta, [imovel(9, 800.0, "2026-01-02", fonte="roca")], tmp_path)
+    con = consultas.conectar(pasta)
+
+    resumo = consultas.resumo_por_imovel(con).set_index(["fonte", "codigo"])
+    assert resumo.loc[("cardinali", 1), "ainda_anunciado"]  # o último dia da Cardinali é o dia 1
+    assert consultas.novidades(con, date(2026, 1, 2))["sairam"].empty

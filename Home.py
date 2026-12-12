@@ -4,7 +4,7 @@ import streamlit as st
 from streamlit_folium import st_folium
 
 from app import formatacao as fmt
-from app.dados import aplicar_filtros, carregar_imoveis
+from app.dados import aplicar_filtros, carregar_imoveis, imobiliarias_desatualizadas
 from app.historico import carregar_historico, marcar_novidades
 from app.interface import (bairros_em_conta, cartoes, estilo, filtros, legenda_do_mapa, numeros,
                            rolar_ate, tabela_imoveis)
@@ -43,6 +43,9 @@ st.title("Bora achar um lugar pra morar?")
 st.markdown(f"Os aluguéis de São Carlos perto da **USP** e da **UFSCar**, num lugar só. "
             f"Atualizado todo dia (o último foi em {fmt.data(imoveis['coletado_em'].max())}), "
             "com os anúncios das imobiliárias Cardinali e Roca.")
+for imobiliaria, dia in imobiliarias_desatualizadas(imoveis).items():
+    st.warning(f"Os anúncios da {imobiliaria} são de {fmt.data(dia)}: o site dela não pôde ser lido "
+               "desde então. Alguns desses imóveis podem já ter sido alugados.", icon=":material/history:")
 
 escolhas = filtros()
 df = aplicar_filtros(imoveis, escolhas)

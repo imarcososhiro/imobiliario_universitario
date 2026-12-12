@@ -113,6 +113,18 @@ def test_falha_comenta_na_issue_que_ja_esta_aberta(github, capsys):
     assert capsys.readouterr().out.strip() == "comentado na issue #7"
 
 
+
+def test_coleta_parcial_avisa_na_issue(github, tmp_path, capsys):
+    log = tmp_path / "coleta.log"
+    log.write_text("ERROR   cardinali: não pôde ser coletada (HTTPStatusError: 403)", encoding="utf-8")
+    github.abrir_issue(7)
+    assert alertas.main(["parcial", "--log", str(log)], ambiente(github)) == 0
+    metodo, caminho, corpo = github.pedidos[-1]
+    assert (metodo, caminho) == ("POST", "/issues/7/comments")
+    assert "**parcial**" in corpo["body"] and "cardinali: não pôde ser coletada" in corpo["body"]
+    assert github.issues[7]["state"] == "open"  # só fecha quando todas as imobiliárias voltarem
+    assert capsys.readouterr().out.strip() == "comentado na issue #7"
+
 def test_coleta_resolvida_fecha_o_aviso(github, capsys):
     github.abrir_issue(7)
     alertas.main(["resolvida"], ambiente(github))

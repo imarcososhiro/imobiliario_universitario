@@ -14,8 +14,10 @@ USER_AGENT = (
 )
 TENTATIVAS = 4
 ESPERA_BASE_S = 2.0
-# Respostas do servidor que costumam ser passageiras e valem uma nova tentativa
-STATUS_TEMPORARIOS = {429, 500, 502, 503, 504}
+# Respostas do servidor que costumam ser passageiras e valem uma nova tentativa.
+# 520 é da Cloudflare; a da Roca responde assim (com Retry-After) quando os pedidos vêm rápido demais
+STATUS_TEMPORARIOS = {429, 500, 502, 503, 504, 520}
+MAX_ESPERA_PEDIDA_S = 120  # teto para o Retry-After que o site pedir
 
 
 class PaginaIndisponivel(Exception):
@@ -45,6 +47,33 @@ class ContadorDeTentativas:
 NOVAS_TENTATIVAS = ContadorDeTentativas()
 
 
+class Ritmo:
+    """Garante um intervalo mínimo entre os pedidos a um site, mesmo com downloads em paralelo."""
+
+    def __init__(self, intervalo_s: float):
+        self.intervalo_s = intervalo_s
+        self._trava = threading.Lock()
+        self._proximo = 0.0
+
+    def esperar(self) -> None:
+        if self.intervalo_s <= 0:
+            return
+        with self._trava:
+            agora = time.monotonic()
+            espera = max(0.0, self._proximo - agora)
+            self._proximo = max(agora, self._proximo) + self.intervalo_s
+        if espera:
+            time.sleep(espera)
+
+
+def espera_pedida(resposta: httpx.Response) -> float | None:
+    """Os segundos do cabeçalho Retry-After (até MAX_ESPERA_PEDIDA_S), se o site mandou um."""
+    try:
+        return min(float(resposta.headers["Retry-After"]), MAX_ESPERA_PEDIDA_S)
+    except (KeyError, ValueError):
+        return None  # sem o cabeçalho, ou com uma data em vez de segundos
+
+
 def criar_cliente(**opcoes) -> httpx.Client:
     return httpx.Client(
         headers={"User-Agent": USER_AGENT},
@@ -59,14 +88,18 @@ def criar_cliente(**opcoes) -> httpx.Client:
     )
 
 
-def baixar(cliente: httpx.Client, url: str) -> str:
+def baixar(cliente: httpx.Client, url: str, ritmo: Ritmo | None = None) -> str:
     """Baixa uma página e devolve o HTML.
 
     Em falhas temporárias (timeout, conexão, HTTP 5xx/429) espera 2 s, 4 s, 8 s...
     e tenta de novo (backoff exponencial). A variação aleatória na espera evita
-    que downloads em paralelo tentem de novo todos ao mesmo tempo.
+    que downloads em paralelo tentem de novo todos ao mesmo tempo. Se o site pedir
+    um tempo (Retry-After), espera pelo menos isso.
     """
     for tentativa in range(1, TENTATIVAS + 1):
+        pedida = None
+        if ritmo:
+            ritmo.esperar()
         try:
             resposta = cliente.get(url)
         except httpx.TransportError as erro:
@@ -82,11 +115,12 @@ def baixar(cliente: httpx.Client, url: str) -> str:
                     resposta.encoding = "cp1252"
                 return resposta.text
             motivo = f"HTTP {resposta.status_code}"
+            pedida = espera_pedida(resposta)
 
         if tentativa == TENTATIVAS:
             raise FalhaDeDownload(f"{motivo} após {TENTATIVAS} tentativas: {url}")
         NOVAS_TENTATIVAS.contar()
-        espera = ESPERA_BASE_S * 2 ** (tentativa - 1) * random.uniform(0.8, 1.2)
+        espera = max(ESPERA_BASE_S * 2 ** (tentativa - 1) * random.uniform(0.8, 1.2), pedida or 0)
         log.warning("%s em %s (tentativa %d/%d); tentando de novo em %.1f s",
                     motivo, url, tentativa, TENTATIVAS, espera)
         time.sleep(espera)

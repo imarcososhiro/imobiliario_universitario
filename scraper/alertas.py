@@ -2,6 +2,7 @@
 
 Uso (no GitHub Actions):
     python -m scraper.alertas falhou --log coleta.log
+    python -m scraper.alertas parcial --log coleta.log
     python -m scraper.alertas resolvida
 
 Só usa a biblioteca padrão do Python: precisa funcionar justamente quando a instalação das
@@ -104,6 +105,20 @@ def texto_da_falha(link: str, etapas: list[str], log: str | None, agora: datetim
     return "\n".join(partes)
 
 
+def texto_parcial(link: str, log: str | None, agora: datetime) -> str:
+    partes = [
+        f"**{agora:%d/%m/%Y %H:%M}** (horário de Brasília): a coleta foi **parcial**.",
+        "",
+        f"- Execução: {link}",
+        "- Pelo menos uma imobiliária não pôde ser coletada. As outras foram atualizadas normalmente; "
+        "a que falhou continua no dashboard com os imóveis da última coleta dela (o motivo está no "
+        "fim do log abaixo e no resumo da execução).",
+    ]
+    if log:
+        partes += ["", f"<details><summary>Fim do log da coleta</summary>\n\n```\n{log}\n```\n</details>"]
+    return "\n".join(partes)
+
+
 def avisar_falha(github: GitHub, texto: str) -> str:
     """Comenta na issue que já está aberta ou abre uma nova. Devolve o que foi feito."""
     abertas = github.issues_abertas()
@@ -128,7 +143,7 @@ def fechar_avisos(github: GitHub, link: str, agora: datetime) -> list[int]:
 def main(argv: list[str] | None = None, ambiente=None) -> int:
     ambiente = os.environ if ambiente is None else ambiente
     parser = argparse.ArgumentParser(description="Avisa (ou fecha o aviso) de coleta quebrada por issue.")
-    parser.add_argument("situacao", choices=["falhou", "resolvida"])
+    parser.add_argument("situacao", choices=["falhou", "parcial", "resolvida"])
     parser.add_argument("--log", type=Path, help="log da coleta, para mostrar o final dele na issue")
     args = parser.parse_args(argv)
 
@@ -142,6 +157,8 @@ def main(argv: list[str] | None = None, ambiente=None) -> int:
         texto = texto_da_falha(link_da_execucao(ambiente), etapas_que_falharam(ambiente.get("PASSOS")),
                                fim_do_log(args.log), agora)
         print(avisar_falha(github, texto))
+    elif args.situacao == "parcial":
+        print(avisar_falha(github, texto_parcial(link_da_execucao(ambiente), fim_do_log(args.log), agora)))
     else:
         fechadas = fechar_avisos(github, link_da_execucao(ambiente), agora)
         print("fechadas: " + ", ".join(f"#{numero}" for numero in fechadas) if fechadas else "nenhum aviso aberto")

@@ -144,7 +144,7 @@ def test_main_grava_o_csv(tmp_path, usar_site_falso):
     # As duas imobiliárias no mesmo CSV, cada uma em ordem de código
     assert [(linha["fonte"], linha["codigo"]) for linha in linhas][:4] == [
         ("cardinali", "203503"), ("cardinali", "240579"), ("cardinali", "241116"), ("cardinali", "241165")]
-    assert [linha["fonte"] for linha in linhas[4:]] == ["roca"] * 5
+    assert [linha["fonte"] for linha in linhas[4:]] == ["roca"] * 4
     assert linhas[0]["total_mensal"] == ""  # aluguel "Consulte-nos"
     assert linhas[2]["total_mensal"] == "1554.0"
 
@@ -159,11 +159,12 @@ def test_main_nao_sobrescreve_quando_a_coleta_encolhe(tmp_path, usar_site_falso)
     assert saida.read_text(encoding="utf-8") == conteudo_anterior
 
 
-def test_main_falha_se_a_listagem_mudar_e_guarda_o_html(tmp_path, usar_site_falso):
+def test_main_segue_se_a_listagem_mudar_e_guarda_o_html(tmp_path, usar_site_falso):
     usar_site_falso(**{"/alugar/Sao-Carlos/Apartamento?pag=1": "<html>layout novo</html>"})
     saida = tmp_path / "imoveis.csv"
-    assert rodar_main(tmp_path, saida) == 1
-    assert not saida.exists()
+    # A Cardinali fica de fora (sem coleta anterior para manter); a Roca é gravada
+    assert rodar_main(tmp_path, saida) == coleta.SAIDA_PARCIAL
+    assert {linha["fonte"] for linha in ler_csv(saida)} == {"roca"}
     falhas = tmp_path / "falhas"
     assert (falhas / "cardinali_listagem.html").read_text(encoding="utf-8") == "<html>layout novo</html>"
     with (falhas / "falhas.csv").open(encoding="utf-8", newline="") as arquivo:
@@ -181,7 +182,7 @@ def test_main_escreve_resumo_no_github_actions(tmp_path, usar_site_falso, monkey
     rodar_main(tmp_path, saida)
     texto = resumo.read_text(encoding="utf-8")
     assert "| | cardinali | roca |" in texto  # uma coluna por imobiliária
-    assert "| Coletados | 4 | 5 |" in texto
+    assert "| Coletados | 4 | 4 |" in texto
     # Cardinali, comparada com a coleta anterior: 241116 baixou de 1.600 para 1.554; 3 novos; 3 saíram.
     # A Roca ainda não estava no CSV: nada para comparar
     assert "| Novos desde a última coleta | 3 | — |" in texto
@@ -189,9 +190,92 @@ def test_main_escreve_resumo_no_github_actions(tmp_path, usar_site_falso, monkey
     assert "| Mudaram de preço | 1 | — |" in texto
 
 
-def test_main_tudo_ou_nada_se_uma_imobiliaria_falhar(tmp_path, usar_site_falso, monkeypatch):
-    usar_site_falso()
+@pytest.fixture
+def cardinali_bloqueada(monkeypatch):
+    def responder(request):
+        if request.url.host == "roca.com.br":
+            return roca_falsa(request)
+        return httpx.Response(403, text="Just a moment...")
+    roca_falsa = responder_roca()
+    transporte = httpx.MockTransport(responder)
+    monkeypatch.setattr(coleta, "criar_cliente", lambda: criar_cliente(transport=transporte))
+
+
+def gravar_cardinali_anterior(saida, quantidade, dia):
+    coleta.salvar_csv([Imovel(codigo=i, fonte="cardinali", url="", tipo="", subtipo="", bairro="", total_mensal=1000.0,
+                              coletado_em=dia) for i in range(quantidade)], saida)
+
+
+def ler_csv(saida):
+    with saida.open(encoding="utf-8", newline="") as arquivo:
+        return list(csv.DictReader(arquivo))
+
+
+def test_main_mantem_a_imobiliaria_que_falhou_com_a_coleta_anterior(tmp_path, cardinali_bloqueada, monkeypatch):
+    hoje = coleta.datetime.now(coleta.FUSO_BRASILIA).date()
+    dia_anterior = (hoje - coleta.timedelta(days=5)).isoformat()
+    saida = tmp_path / "imoveis.csv"
+    gravar_cardinali_anterior(saida, 3, dia_anterior)
+    resumo = tmp_path / "resumo.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(resumo))
+
+    assert rodar_main(tmp_path, saida) == coleta.SAIDA_PARCIAL
+
+    linhas = ler_csv(saida)
+    cardinali = [linha for linha in linhas if linha["fonte"] == "cardinali"]
+    roca_hoje = [linha for linha in linhas if linha["fonte"] == "roca"]
+    # A Cardinali continua, com a data em que foi vista de verdade; a Roca foi atualizada
+    assert [(linha["codigo"], linha["coletado_em"], linha["total_mensal"]) for linha in cardinali] == [
+        ("0", dia_anterior, "1000.0"), ("1", dia_anterior, "1000.0"), ("2", dia_anterior, "1000.0")]
+    assert len(roca_hoje) == 4 and {linha["coletado_em"] for linha in roca_hoje} == {hoje.isoformat()}
+    assert [linha["fonte"] for linha in linhas] == ["cardinali"] * 3 + ["roca"] * 4  # ordem de sempre
+    assert f"Continuam os 3 imóveis da coleta de {dia_anterior}" in resumo.read_text(encoding="utf-8")
+
+
+def test_main_descarta_coleta_anterior_velha_demais(tmp_path, cardinali_bloqueada):
+    hoje = coleta.datetime.now(coleta.FUSO_BRASILIA).date()
+    saida = tmp_path / "imoveis.csv"
+    gravar_cardinali_anterior(saida, 3, (hoje - coleta.timedelta(days=coleta.MAX_DIAS_DADOS_ANTIGOS + 1)).isoformat())
+
+    assert rodar_main(tmp_path, saida) == coleta.SAIDA_PARCIAL
+    assert {linha["fonte"] for linha in ler_csv(saida)} == {"roca"}
+
+
+def test_main_parcial_sem_coleta_anterior(tmp_path, cardinali_bloqueada):
+    saida = tmp_path / "imoveis.csv"
+    assert rodar_main(tmp_path, saida) == coleta.SAIDA_PARCIAL
+    assert {linha["fonte"] for linha in ler_csv(saida)} == {"roca"}
+
+
+def test_main_nao_grava_nada_se_todas_falharem(tmp_path, usar_site_falso, monkeypatch):
+    usar_site_falso(**{"/alugar/Sao-Carlos/Apartamento?pag=1": "<html>layout novo</html>"})
     monkeypatch.setattr(roca, "URL_SITEMAP", "https://roca.com.br/sitemap-que-sumiu.xml")
     saida = tmp_path / "imoveis.csv"
+    gravar_cardinali_anterior(saida, 3, "2026-11-18")
+    conteudo_anterior = saida.read_text(encoding="utf-8")
     assert rodar_main(tmp_path, saida) == 1
-    assert not saida.exists()  # a Cardinali deu certo, mas o CSV não é gravado só com ela
+    assert saida.read_text(encoding="utf-8") == conteudo_anterior
+    assert (tmp_path / "falhas" / "cardinali_listagem.html").exists()  # o HTML da listagem continua guardado
+
+
+
+def test_coleta_para_quando_o_site_bloqueia_no_meio(tmp_path):
+    """Muitas falhas seguidas (site bloqueando): para logo, sem pedir as páginas que faltam."""
+    pedidos = []
+
+    class FonteFalsa:
+        FONTE = "falsa"
+        DOWNLOADS_SIMULTANEOS = 1
+
+        @staticmethod
+        def listar_urls(cliente):
+            return [f"https://exemplo.com/{i}" for i in range(500)], 500
+
+    def responder(request):
+        pedidos.append(request)
+        return httpx.Response(403)
+
+    with criar_cliente(transport=httpx.MockTransport(responder)) as cliente:
+        with pytest.raises(coleta.ColetaInterrompida, match="51 falhas depois de 51 de 500"):
+            coletar(FonteFalsa, cliente)
+    assert len(pedidos) == 51  # limite: 10% de 500

@@ -44,8 +44,11 @@ def resumo_por_imovel(con) -> pd.DataFrame:
             arg_min(total_mensal, coletado_em) AS primeiro_total,
             arg_max(total_mensal, coletado_em) AS ultimo_total,
             min(total_mensal)                  AS menor_total,
-            max(coletado_em) = (SELECT max(coletado_em) FROM snapshots) AS ainda_anunciado
+            -- Comparado com o último dia da própria imobiliária: um dia em que uma delas não pôde
+            -- ser coletada não faz os imóveis dela parecerem ter saído do site
+            max(coletado_em) = any_value(ultimo_dia_da_fonte) AS ainda_anunciado
         FROM snapshots
+        JOIN (SELECT fonte, max(coletado_em) AS ultimo_dia_da_fonte FROM snapshots GROUP BY fonte) USING (fonte)
         GROUP BY fonte, codigo
         ORDER BY fonte, codigo
     """).df()
@@ -91,6 +94,8 @@ def novidades(con, dia: date | None = None) -> dict[str, pd.DataFrame]:
     sairam = con.execute("""
         SELECT * FROM snapshots antes
         WHERE coletado_em = $anterior
+          -- Só imobiliárias coletadas no dia: se uma ficou de fora, os imóveis dela não "saíram"
+          AND fonte IN (SELECT fonte FROM snapshots WHERE coletado_em = $dia)
           AND NOT EXISTS (SELECT 1 FROM snapshots atual
                           WHERE atual.coletado_em = $dia
                             AND atual.fonte = antes.fonte AND atual.codigo = antes.codigo)

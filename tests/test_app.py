@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 
 from app.bairros import RODOVIARIA, UFSCAR, USP, buscar_contorno, buscar_coords, distancia_km, padronizar_bairro
-from app.dados import Filtros, aplicar_filtros, carregar_imoveis, marcar_duplicatas
+from app.dados import Filtros, aplicar_filtros, carregar_imoveis, imobiliarias_desatualizadas, marcar_duplicatas
 from scraper.modelo import COLUNAS
 
 
@@ -115,3 +115,12 @@ def test_marcar_duplicatas():
     ], columns=["fonte", "bairro", "dormitorios", "area_m2", "total_mensal"], index=range(10, 17))
     duplicata = marcar_duplicatas(df)["duplicata_de"]
     assert duplicata.dropna().to_dict() == {10: "roca", 11: "cardinali", 15: "roca"}
+
+
+def test_imobiliarias_desatualizadas():
+    from datetime import date
+    df = pd.DataFrame({"fonte": ["cardinali", "roca", "roca"],
+                       "coletado_em": [date(2026, 11, 18), date(2026, 12, 12), date(2026, 12, 12)]})
+    assert imobiliarias_desatualizadas(df) == {"Cardinali": date(2026, 11, 18)}
+    assert imobiliarias_desatualizadas(df[df["fonte"] == "roca"]) == {}
+    assert imobiliarias_desatualizadas(df.iloc[0:0]) == {}

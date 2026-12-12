@@ -1,21 +1,23 @@
 """Imóveis para alugar em São Carlos no site da Roca Imóveis (roca.com.br).
 
-O site é feito em Next.js e tem uma busca própria (/api/solr/search/) que responde em JSON,
-com os mesmos dados que aparecem nas páginas. Então não precisa de navegador nem de ler HTML:
-1. O sitemap (indicado no robots.txt) lista todos os imóveis, com links como
+O site é renderizado no servidor, então não precisa de navegador: basta baixar o HTML.
+1. O sitemap lista todos os imóveis, com links como
    /imovel/locacao/apartamentos/sao-carlos/jardim-paraiso/61376
-2. A busca recebe os códigos em lotes e devolve os dados de cada imóvel.
+2. A página de cada imóvel traz os valores, as características e um JSON-LD (schema.org).
 
-São uns 12 pedidos por dia, em vez de baixar ~2.100 páginas de ~430 KB cada.
-A busca também traz o endereço completo, que o projeto não guarda (fica no nível do bairro).
+Até novembro de 2026 o site tinha uma busca em JSON (/api/solr/search/) que trazia tudo em
+uns 12 pedidos. O site novo não tem mais essa busca, e a listagem só pagina com ?page=, que o
+robots.txt pede para não seguir: por isso é uma página por imóvel, como na Cardinali (com
+gzip, uns 45 KB cada), uma de cada vez e com um intervalo entre elas.
 """
 import json
 import logging
 import re
-from dataclasses import dataclass, field
-from urllib.parse import quote
 from xml.etree import ElementTree
 
+from bs4 import BeautifulSoup
+
+from scraper.conversao import normalizar_texto, para_inteiro, para_numero
 from scraper.download import baixar
 from scraper.modelo import Imovel
 
@@ -24,25 +26,51 @@ log = logging.getLogger(__name__)
 FONTE = "roca"
 SITE = "https://roca.com.br"
 URL_SITEMAP = f"{SITE}/sitemaps/propertys.xml"
-URL_BUSCA = f"{SITE}/api/solr/search/"
 CIDADE = "sao-carlos"
+# O site da Roca (atrás da Cloudflare) começa a recusar os pedidos (HTTP 429/520) quando eles vêm
+# rápido: com 4 em paralelo, depois de ~60 páginas. Um por vez, com folga: ~30 min por dia
+DOWNLOADS_SIMULTANEOS = 1
+INTERVALO_S = 1.2
 # Categoria no link -> tipo do imóvel (os mesmos tipos da Cardinali; comerciais e terrenos ficam de fora)
 TIPOS = {"apartamentos": "Apartamento", "casas": "Casa"}
-POR_PEDIDO = 200  # códigos por pedido à busca (todos de uma vez deixariam o link comprido demais)
 
 RE_LINK = re.compile(rf"^{re.escape(SITE)}/imovel/(?:locacao|venda-e-locacao)/(?P<categoria>[a-z-]+)/"
                      rf"(?P<cidade>[a-z-]+)/[^/]+/(?P<codigo>\d+)$")
 NAMESPACE_SITEMAP = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
 
-# Características (campo prop_char_<número> da busca) -> campo do Imovel. Os números vêm da
-# tabela de características do site: 5 Dormitórios, 6 Sendo dormitórios suítes, 176 Total de
-# banheiros, 12 Garagens, 95 Área útil, 1 Área construída, 2 Área total
-CONTAGENS = {5: "dormitorios", 6: "suites", 176: "banheiros", 12: "vagas"}
-AREAS = {95: "area_util_m2", 1: "area_construida_m2", 2: "area_total_m2"}
+# O site novo não diz o subtipo em nenhum campo, só no título do anúncio ("Kitnet para alugar
+# no Centro...", "Casa Comercial para alugar..."). Procurado nesta ordem; sem nenhum, "Padrão"
+SUBTIPOS_NO_TITULO = [
+    (r"kit ?net|kitchnet|kitchenette|kitinete|quitinete", "Kitnet"),
+    (r"studio|estudio", "Studio"),
+    (r"flat", "Flat"),
+    (r"comercia(?:l|is)", "Comercial"),
+    (r"cobertura", "Cobertura"),
+    (r"sobrado", "Sobrado"),
+    (r"edicula", "Edícula"),
+    (r"chacara", "Chácara"),
+    (r"duplex", "Duplex"),
+    (r"garden", "Garden"),
+    (r"alto padrao", "Alto Padrão"),
+]
+
+# Rótulo no quadro de valores (normalizado) -> campo do Imovel
+ROTULOS_VALORES = {"condominio": "condominio", "iptu mensal": "iptu", "iptu": "iptu", "total mensal": "total_mensal"}
+
+# Rótulo no quadro de características (normalizado, sem o plural) -> (campo do Imovel, conversor)
+CARACTERISTICAS = {
+    "quarto": ("dormitorios", para_inteiro),
+    "suite": ("suites", para_inteiro),
+    "banheiro": ("banheiros", para_inteiro),
+    "vaga": ("vagas", para_inteiro),
+    "area util": ("area_util_m2", para_numero),
+    "area construida": ("area_construida_m2", para_numero),
+    "area total": ("area_total_m2", para_numero),
+}
 
 
 class ErroDeExtracao(Exception):
-    """A resposta do site não está no formato esperado (provavelmente o site mudou).
+    """A página não está no formato esperado (provavelmente o site mudou).
 
     O texto recebido vai junto em `html`, para ser salvo e investigado (como na Cardinali).
     """
@@ -50,15 +78,6 @@ class ErroDeExtracao(Exception):
     def __init__(self, mensagem: str, html: str | None = None):
         super().__init__(mensagem)
         self.html = html
-
-
-@dataclass
-class ColetaEmLote:
-    imoveis: list[Imovel] = field(default_factory=list)
-    anunciados: int = 0                    # imóveis de São Carlos para alugar no sitemap
-    falhas: list[tuple[str, str]] = field(default_factory=list)  # (link, motivo)
-    indisponiveis: int = 0                 # estavam no sitemap, mas a busca não os devolveu
-    nao_alugam_para_estudantes: int = 0    # o site marca alguns imóveis assim; ficam de fora
 
 
 def listar_imoveis(xml: str) -> dict[int, str]:
@@ -71,111 +90,121 @@ def listar_imoveis(xml: str) -> dict[int, str]:
     return imoveis
 
 
-def url_busca(codigos: list[int]) -> str:
-    """A busca recebe um JSON no próprio link: {"idtsPropertys": [códigos], "numRows": quantos}."""
-    consulta = json.dumps({"idtsPropertys": codigos, "numRows": len(codigos)}, separators=(",", ":"))
-    return URL_BUSCA + quote(consulta)
-
-
-def _valor(doc: dict, campo: str) -> float | None:
-    """Valores em reais: zero ou vazio viram None (o site usa 0 para "não tem")."""
-    valor = doc.get(campo)
-    return float(valor) if valor else None
-
-
-def aluguel_escondido(doc: dict) -> bool:
-    """Se o site mostra "Valor sob consulta" no lugar do aluguel.
-
-    A página do imóvel traz a marcação flgHideValLocationSite, mas a busca devolve 0 para todos.
-    Os sinais que a busca traz são os dois motivos que o site tem para esconder o aluguel:
-    - o imóvel ainda está alugado, com previsão de saída do inquilino (dtaPrevisionOutput): o
-      site mostra "Disponível em breve" e, por configuração, esconde o valor;
-    - a imobiliária escondeu o valor à mão: esses imóveis também não vão para os portais de
-      anúncio (portalLocation vazio).
-    """
-    return bool(doc.get("flgHideValLocationSite") or doc.get("dtaPrevisionOutput")
-                or not doc.get("portalLocation"))
-
-
-def _foto(doc: dict) -> str | None:
-    fotos = json.loads(doc.get("jsonPhotos") or "[]")
-    return next((foto["urlPhoto"] for foto in fotos
-                 if not foto.get("flgNotShowSite") and str(foto.get("urlPhoto", "")).startswith("https://")), None)
-
-
-def imovel_da_busca(doc: dict, url: str, coletado_em: str | None = None) -> Imovel:
-    """Converte um imóvel da busca do site para o formato comum (scraper/modelo.py)."""
-    aluguel = None if aluguel_escondido(doc) else _valor(doc, "valLocation")
-    condominio, iptu = _valor(doc, "valCondominium"), _valor(doc, "valMonthIptu")
-    bairro = doc["namDistrict"].strip()
-    imovel = Imovel(
-        codigo=int(doc["idtProperty"]),
-        fonte=FONTE,
-        url=url,
-        tipo=TIPOS[RE_LINK.match(url)["categoria"]],
-        subtipo=doc["namSubCategory"],
-        bairro=bairro.title() if bairro.isupper() else bairro,  # o site às vezes escreve "CENTRO"
-        titulo=doc.get("desTitleSite") or None,
-        # Casas de subtipo "Comercial" são para negócio: o dashboard deixa de fora, como na Cardinali
-        finalidade="Comercial" if doc["namSubCategory"] == "Comercial" else "Residencial",
-        situacao="RESERVADO" if doc.get("flgReservedLocation") else "DISPONÍVEL",
-        aluguel=aluguel,
-        condominio=condominio,
-        iptu=iptu,
-        # Como na Cardinali: aluguel + condomínio + IPTU. Sem aluguel ("consulte"), sem total
-        total_mensal=round(aluguel + (condominio or 0) + (iptu or 0), 2) if aluguel else None,
-        foto_url=_foto(doc),
-        coletado_em=coletado_em,
-    )
-    for numero, campo in CONTAGENS.items():
-        valor = doc.get(f"prop_char_{numero}")
-        setattr(imovel, campo, int(valor) if valor not in (None, "") else None)
-    for numero, campo in AREAS.items():
-        valor = doc.get(f"prop_char_{numero}")
-        setattr(imovel, campo, float(valor) if valor else None)
-    return imovel
-
-
-def baixar_imoveis(cliente, hoje: str) -> ColetaEmLote:
-    """Lista os imóveis pelo sitemap e busca os dados deles em lotes."""
+def listar_urls(cliente) -> tuple[list[str], int]:
+    """Os links de todos os imóveis a coletar, e quantos o sitemap tem."""
     sitemap = baixar(cliente, URL_SITEMAP)
     links = listar_imoveis(sitemap)
     if not links:
         raise ErroDeExtracao("sitemap da Roca sem imóveis de São Carlos para alugar: o site mudou?", html=sitemap)
-    log.info("Roca: %d imóveis de São Carlos para alugar no sitemap", len(links))
+    return list(links.values()), len(links)
 
-    resultado = ColetaEmLote(anunciados=len(links))
-    codigos = list(links)
-    devolvidos = com_portais = 0
-    for inicio in range(0, len(codigos), POR_PEDIDO):
-        resposta = baixar(cliente, url_busca(codigos[inicio:inicio + POR_PEDIDO]))
+
+def subtipo_do_titulo(titulo: str) -> str:
+    texto = normalizar_texto(titulo)
+    return next((subtipo for padrao, subtipo in SUBTIPOS_NO_TITULO if re.search(rf"\b(?:{padrao})\b", texto)),
+                "Padrão")
+
+
+def extrair_imovel(html: str, url: str, coletado_em: str | None = None) -> Imovel:
+    """Lê a página de um imóvel e devolve no formato comum (scraper/modelo.py)."""
+    achado = RE_LINK.match(url)
+    if not achado:
+        raise ErroDeExtracao(f"link fora do formato esperado: {url}")
+    soup = BeautifulSoup(html, "lxml")
+    titulo_h1 = soup.find(id="property-header-title")
+    valores = soup.find("section", attrs={"aria-label": re.compile(r"^Valores do im")})
+    if titulo_h1 is None or valores is None:
+        raise ErroDeExtracao("página sem título ou sem o quadro de valores: o site mudou?", html=html)
+
+    titulo = titulo_h1.get_text(" ", strip=True)
+    subtipo = subtipo_do_titulo(titulo)
+    imovel = Imovel(
+        codigo=int(achado["codigo"]),
+        fonte=FONTE,
+        url=url,
+        tipo=TIPOS[achado["categoria"]],
+        subtipo=subtipo,
+        bairro=_bairro(soup, html),
+        titulo=titulo,
+        # Casas comerciais são para negócio: o dashboard deixa de fora, como na Cardinali
+        finalidade="Comercial" if subtipo == "Comercial" else "Residencial",
+        situacao=_situacao(titulo_h1),
+        coletado_em=coletado_em,
+    )
+    _ler_valores(valores, imovel)
+    _ler_caracteristicas(soup, imovel)
+    imovel.foto_url = _foto(soup)
+    return imovel
+
+
+def _bairro(soup: BeautifulSoup, html: str) -> str:
+    """O bairro vem da trilha de navegação (Início / Alugar / Bairro / código)."""
+    trilha = soup.find("nav", attrs={"aria-label": re.compile("navega")})
+    # /alugar/<bairro>-sao-carlos-sp, ou /imoveis/... nos que também estão à venda
+    link = trilha.find("a", href=re.compile(r"^/(?:alugar|imoveis)/[^/]+-sp$")) if trilha else None
+    if link is None:
+        raise ErroDeExtracao("página sem o bairro na trilha de navegação: o site mudou?", html=html)
+    bairro = link.get_text(" ", strip=True)
+    return bairro.title() if bairro.isupper() else bairro  # o site às vezes escreve "CENTRO"
+
+
+def _situacao(titulo_h1) -> str:
+    """Pelas etiquetas acima do título: "Locação", "Disponível em breve", "Reservado"..."""
+    etiquetas = titulo_h1.find_previous_sibling("ul")
+    textos = [normalizar_texto(item.get_text(" ", strip=True)) for item in etiquetas.find_all("li")] if etiquetas else []
+    if any(texto.startswith("reservad") for texto in textos):
+        return "RESERVADO"
+    if any(texto.startswith("disponivel em breve") for texto in textos):
+        return "DISPONÍVEL EM BREVE"
+    return "DISPONÍVEL"
+
+
+def _ler_valores(quadro, imovel: Imovel) -> None:
+    """Aluguel ("R$ 1.280 Sem desconto de pontualidade: R$ 1.536" ou "Valor sob consulta"), condomínio,
+    IPTU e total. Como na Cardinali: `aluguel` é o valor cheio e `aluguel_bonificado` o com desconto."""
+    for rotulo in quadro.find_all("dt"):
+        valor = rotulo.find_next_sibling("dd")
+        if valor is None:
+            continue
+        chave, texto = normalizar_texto(rotulo.get_text(" ", strip=True)), valor.get_text(" ", strip=True)
+        if chave == "aluguel":
+            sem_desconto = re.search(r"sem desconto[^:]*:\s*(R\$\s*[\d.,]+)", texto, re.IGNORECASE)
+            if sem_desconto:
+                imovel.aluguel = para_numero(sem_desconto.group(1))
+                imovel.aluguel_bonificado = para_numero(texto[:sem_desconto.start()])
+            else:
+                imovel.aluguel = para_numero(texto)  # "Valor sob consulta" vira None
+        elif chave in ROTULOS_VALORES:
+            setattr(imovel, ROTULOS_VALORES[chave], para_numero(texto))
+    a_pagar = imovel.aluguel_bonificado or imovel.aluguel
+    if a_pagar is None:
+        imovel.total_mensal = None  # sem aluguel ("sob consulta"), sem total
+    elif imovel.total_mensal is None:
+        imovel.total_mensal = round(a_pagar + (imovel.condominio or 0) + (imovel.iptu or 0), 2)
+
+
+def _ler_caracteristicas(soup: BeautifulSoup, imovel: Imovel) -> None:
+    """Lista "40 m² Área útil", "1 Quarto", "2 Banheiros"... embaixo do título Características."""
+    titulo = soup.find(lambda tag: tag.name in ("h2", "h3") and tag.get_text(strip=True) == "Características")
+    lista = titulo.find_next("ul") if titulo else None
+    for item in lista.find_all("li") if lista else []:
+        partes = [parte.get_text(" ", strip=True) for parte in item.find_all("span", recursive=True)
+                  if not parte.find("span")]
+        if len(partes) < 2:
+            continue
+        rotulo = re.sub(r"s$", "", normalizar_texto(partes[-1]))
+        if rotulo in CARACTERISTICAS:
+            campo, converter = CARACTERISTICAS[rotulo]
+            setattr(imovel, campo, converter(partes[-2]))
+
+
+def _foto(soup: BeautifulSoup) -> str | None:
+    for script in soup.find_all("script", type="application/ld+json"):
         try:
-            docs = json.loads(resposta)["response"]["docs"]
-        except (ValueError, KeyError, TypeError) as erro:
-            raise ErroDeExtracao(f"resposta da busca da Roca fora do formato esperado ({erro!r})",
-                                 html=resposta) from erro
-        devolvidos += len(docs)
-        com_portais += sum(1 for doc in docs if doc.get("portalLocation"))
-        for doc in docs:
-            url = links.get(doc.get("idtProperty"), f"{SITE}/imovel/{doc.get('idtProperty')}")
-            if not doc.get("flgShowSite", 1):
-                resultado.indisponiveis += 1
-                continue
-            if doc.get("flgNotRentedForStudents"):
-                resultado.nao_alugam_para_estudantes += 1
-                continue
-            try:
-                resultado.imoveis.append(imovel_da_busca(doc, url, coletado_em=hoje))
-            except (KeyError, TypeError, ValueError, AttributeError) as erro:
-                # Como na Cardinali: o erro é registrado e entra na taxa de falhas
-                resultado.falhas.append((url, f"{type(erro).__name__}: {erro}"))
-                log.warning("Falha em %s: %s", url, erro)
-    if devolvidos and not com_portais:
-        # Sem esse campo, todos os imóveis ficariam "sob consulta" (aluguel_escondido) e a Roca
-        # sumiria do dashboard sem nenhum aviso: melhor a coleta falhar e abrir a issue
-        raise ErroDeExtracao("a busca da Roca não trouxe portalLocation em nenhum imóvel: o site mudou?",
-                             html=resposta)
-    resultado.indisponiveis += len(links) - devolvidos
-    log.info("Roca: %d imóveis lidos, %d não alugam para estudantes", len(resultado.imoveis),
-             resultado.nao_alugam_para_estudantes)
-    return resultado
+            dados = json.loads(script.string or "")
+        except ValueError:
+            continue
+        if isinstance(dados, dict) and dados.get("@type") == "RealEstateListing":
+            foto = dados.get("image")
+            return foto[0] if isinstance(foto, list) and foto else foto or None
+    return None

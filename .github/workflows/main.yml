@@ -18,7 +18,8 @@ jobs:
   atualizar_csv:
     # Versão fixa: o ubuntu-latest passa a ser o Ubuntu 26 a partir de 19/10/2026
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # A Roca é coletada devagar (~30 min), para não ser bloqueada pelo site
+    timeout-minutes: 150
 
     steps:
       - name: Checkout do repositório
@@ -46,6 +47,10 @@ jobs:
       # Cada download já tenta de novo sozinho; estas tentativas cobrem o
       # site fora do ar por alguns minutos. O scraper sai com erro (e não
       # grava o CSV) se o resultado parecer quebrado.
+      # Código 3 = coleta parcial: o CSV foi gravado, mas alguma imobiliária
+      # não pôde ser lida e ficou com os imóveis da última coleta dela. Aí não
+      # adianta tentar de novo (ex.: o site bloqueou robôs): segue para gravar
+      # e o aviso por issue dispara mesmo assim (saída `parcial`).
       # O tee guarda a saída em coleta.log (o fim dele vai no aviso de falha).
       # Com `shell: bash`, o Actions liga o pipefail: o resultado de
       # "python | tee" é o do python, e não o do tee (que nunca falha).
@@ -55,11 +60,17 @@ jobs:
         run: |
           for tentativa in 1 2 3; do
             echo "::group::Tentativa $tentativa"
-            if timeout 15m python -m scraper 2>&1 | tee -a coleta.log; then
-              echo "::endgroup::"
+            codigo=0
+            timeout 45m python -m scraper 2>&1 | tee -a coleta.log || codigo=$?
+            echo "::endgroup::"
+            if [ "$codigo" -eq 0 ]; then
               exit 0
             fi
-            echo "::endgroup::"
+            if [ "$codigo" -eq 3 ]; then
+              echo "parcial=true" >> "$GITHUB_OUTPUT"
+              echo "::warning::Coleta parcial: alguma imobiliária ficou com os dados da última coleta"
+              exit 0
+            fi
             echo "::warning::Tentativa $tentativa do scraper falhou"
             sleep 300
           done
@@ -116,8 +127,14 @@ jobs:
           PASSOS: ${{ toJSON(steps) }}
         run: python3 -m scraper.alertas falhou --log coleta.log
 
+      - name: Avisar que a coleta foi parcial
+        if: success() && steps.scraper.outputs.parcial == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m scraper.alertas parcial --log coleta.log
+
       - name: Fechar o aviso de coleta quebrada
-        if: success()
+        if: success() && steps.scraper.outputs.parcial != 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -m scraper.alertas resolvida
