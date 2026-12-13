@@ -153,7 +153,9 @@ def coletar(fonte, cliente, hoje: str | None = None, pasta_falhas: Path | None =
                 log.warning("Falha em %s: %s", url, motivo)
                 if len(resultado.falhas) > max_falhas:
                     executor.shutdown(wait=True, cancel_futures=True)
-                    raise ColetaInterrompida(f"{len(resultado.falhas)} falhas depois de {processados} de "
+                    # Só o que foi tentado de fato (os cancelados também passam por este laço)
+                    tentados = len(resultado.imoveis) + len(resultado.falhas) + resultado.indisponiveis
+                    raise ColetaInterrompida(f"{len(resultado.falhas)} falhas depois de {tentados} de "
                                              f"{len(urls)} imóveis (a última: {motivo})")
             if processados % 100 == 0:
                 log.info("%d/%d imóveis processados", processados, len(urls))
